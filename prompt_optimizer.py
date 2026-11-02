@@ -9,7 +9,9 @@ import base64
 from difflib import SequenceMatcher
 from functools import lru_cache
 import gc
+import hashlib
 import json
+import logging
 import os
 import platform
 from pathlib import Path
@@ -1040,6 +1042,103 @@ def _official_h3_source_instruction(task: str) -> str:
         "When the user references '<video N> motion', describe the MOTION ARC and how it transfers "
         "to the target subject; do NOT describe the source video's subject appearance or background."
     )
+
+
+def _system_prompt_local_llama_h3(
+    task: str,
+    duration: float,
+    labels: list[str],
+    output_language: str,
+    context: dict | None = None,
+) -> str:
+    """Compact H3 instructions for local reasoning models with slow long-context prefill."""
+    task_upper = str(task or "T2VA").upper()
+    full_reference = task_upper in {"REF2VA", "HYBRID", "REFMOD"}
+    sections = (
+        "subject_definitions, summary, retention_analysis, detailed_description, "
+        "overall_soundscape, non_diegetic_music"
+        if full_reference else
+        "integrated_multimodal_description, overall_soundscape, non_diegetic_music"
+    )
+    label_text = ", ".join(str(label) for label in labels if label) or "none"
+    keyframes = []
+    for item in (context or {}).get("keyframes") or []:
+        if not isinstance(item, dict) or not item.get("label"):
+            continue
+        role = str(item.get("role") or "reference")
+        keyframes.append(f"{item['label']} ({role})")
+    keyframe_text = ", ".join(keyframes) or "none"
+    language_rule = (
+        "Write all descriptive prose in Simplified Chinese. Keep official field names, "
+        "[Shot N], media/subject labels, and fixed retention markers in English."
+        if str(output_language).lower() in {"中文", "chinese", "zh", "zh-cn"} else
+        "Write all descriptive prose in English. Preserve supplied dialogue and visible text in their original language."
+    )
+    task_rule = {
+        "I2VA": "Begin from the supplied image at 0.00s and develop forward.",
+        "L2VA": f"Develop from a plausible opening and converge to the supplied final image at {duration:.2f}s.",
+        "FL2VA": f"Create one continuous motion path from picture 1 at 0.00s to picture 2 at {duration:.2f}s; include both exact labels.",
+    }.get(task_upper, "Build the requested video from the supplied prompt and references.")
+    reference_rule = (
+        "For image references, define every action subject as <Subject N> and link it to the matching "
+        "<picture N>; use only visible traits when image data is supplied, otherwise only user-stated traits. "
+        "For RefMod labels, do not invent latent-only appearance. Treat video references as motion sources, "
+        "not identity or scene references. Preserve every label and never swap identities."
+        if full_reference else
+        "Preserve supplied media labels exactly. Do not invent unseen identities, dialogue, lyrics, or visible text."
+    )
+    if full_reference:
+        reference_rule += (
+            " In retention_analysis, use one concise '<label>: marker - explanation' line per reference, "
+            "using only fully_preserved, partially_preserved, attribute_transfer, or weak_reference for visual "
+            "references; use fully_copy, partially_copy, reference, or weak_reference for audio. Never use "
+            "category labels such as Identity or Scene as markers. In subject_definitions, define each referenced "
+            "image as its matching <Subject N> with the exact <picture N> source tag; this includes scene images. "
+            "Never add standalone <picture N>: entries there. Every <Subject N> used in a shot must have exactly "
+            "one matching definition; never use an undefined Subject label."
+        )
+    audio_mode = str((context or {}).get("audio_mode") or "native")
+    audio_rule = (
+        "Preserve the source video's original audio unchanged; do not invent or describe unheard audio."
+        if audio_mode == "lock_source" else
+        "Describe audio conservatively; do not invent exact dialogue, lyrics, or unheard sounds."
+    )
+    dialogue_rule = (
+        "Place each spoken line exactly once in its timed shot description. Keep dialogue and voice cues out of "
+        "overall_soundscape and non_diegetic_music; those sections describe ambience and music only."
+    )
+    shot_counts = (
+        "Use a coherent shot count for the duration: 0-3s 1-2; 3-5s 2-3; 5-10s 3-5; "
+        "10-15s 4-6; 15-20s 5-8; 20-30s 6-10, unless the user specifies pacing."
+    )
+    return (
+        "You write concise, production-ready prompts for MiniMax H3. Return only the finished prompt, "
+        "with no preface, markdown, bold text, or markdown-formatted headings.\n"
+        f"Task={task_upper}; duration={duration:.2f}s; output_language={output_language}; references={label_text}; "
+        f"keyframe_roles={keyframe_text}. {task_rule}\n"
+        f"Use exactly these sections, in order, each heading on its own line followed by a colon and newline: {sections}.\n"
+        f"{language_rule} Preserve the user's intent and chronological event order. "
+        "Every shot must inherit the previous shot's final subject poses, positions, props, and action state; "
+        "a camera cut never resets or repeats a completed action. "
+        f"{reference_rule}\n"
+        "In the main timeline, use explicit, continuous, non-overlapping '[Shot N] X.XXs-YY.YYs:' ranges; "
+        f"start at 0.00s and end exactly at {duration:.2f}s. {shot_counts} Describe observable actions, "
+        "reactions, blocking, screen direction, camera, and a resolved ending. Keep state changes causal; "
+        "do not repeat completed actions. Preserve supplied spoken lines verbatim, tag them as "
+        "<d>[Chinese]...</d> or <d>[English]...</d>, and place each at its speaking moment. "
+        f"{audio_rule} {dialogue_rule} Use vivid but efficient detail; do not add events that contradict the prompt."
+    )
+
+
+def _uses_local_llama_reasoning_api(config: dict) -> bool:
+    if str(config.get("mode") or "api").lower() == "local":
+        return False
+    api_host = (urllib.parse.urlparse(str(config.get("api_url") or "")).hostname or "").lower()
+    model_name = str(config.get("model") or "").lower()
+    thinking_model = any(marker in model_name for marker in (
+        "qwen3", "deepseek", "glm-4.5", "glm-4.6", "glm-4.7", "glm-5", "hunyuan-a13b",
+    ))
+    return api_host in {"localhost", "127.0.0.1", "::1"} and thinking_model
 
 
 def _system_prompt_minimax_h3(
@@ -2120,6 +2219,49 @@ def _format_prompt_sections(text: str) -> str:
     return formatted.strip()
 
 
+def _normalize_local_llama_h3_output(text: str) -> str:
+    headings = (
+        "subject_definitions|summary|retention_analysis|detailed_description|"
+        "image_description|integrated_multimodal_description|overall_soundscape|non_diegetic_music"
+    )
+    value = str(text or "")
+    value = re.sub(
+        rf"(?im)^\s*\*\*\s*({headings})\s*:\s*\*\*\s*",
+        lambda match: f"{match.group(1).lower()}:\n",
+        value,
+    )
+    value = re.sub(
+        rf"(?im)^\s*\*\*\s*({headings})\s*\*\*\s*:\s*",
+        lambda match: f"{match.group(1).lower()}:\n",
+        value,
+    )
+    value = re.sub(
+        r"(<(?:picture|video|audio)\s+\d+)(weight\s*=)",
+        r"\1 \2",
+        value,
+        flags=re.IGNORECASE,
+    )
+    value = re.sub(
+        rf"(?im)^[ \t]*(?:\*\*[ \t]*)?({headings})(?:[ \t]*\*\*)?[ \t]*:?[ \t]*$",
+        lambda match: f"{match.group(1).lower()}:\n",
+        value,
+    )
+    value = _format_prompt_sections(value)
+    retention = re.search(
+        r"(?is)(?P<header>^\s*retention_analysis\s*:\s*)(?P<body>.*?)(?=^\s*(?:detailed_description|overall_soundscape|non_diegetic_music)\s*:|\Z)",
+        value,
+        flags=re.MULTILINE,
+    )
+    if retention:
+        body = re.sub(
+            r"(?im)(^\s*<(?:picture|video|audio)\s+\d+(?:\s+[^>]*)?>\s*:\s*)(?:identity|scene)(\s*[-–—])",
+            r"\1fully_preserved\2",
+            retention.group("body"),
+        )
+        value = value[:retention.start("body")] + body + value[retention.end("body"):]
+    return value
+
+
 def _normalize_subject_shorthand(text: str) -> str:
     """Guarantee that standalone S1-S20 references use official parentheses."""
     return re.sub(
@@ -2134,7 +2276,11 @@ def _extract_explicit_dialogues(prompt: str) -> list[tuple[str, str]]:
     """Extract only dialogue that the user explicitly supplied, preserving its exact text."""
     source = str(prompt or "")
     candidates = []
-    speech_marker = r"(?:说|说道|说着|喊|喊道|问|问道|回答|答道|台词|对白|says?|speaks?|shouts?|asks?|replies?)"
+    speech_marker = (
+        r"(?:说|说道|说着|喊|喊道|问|问道|回答|答道|台词|对白|"
+        r"自言自语|自语|嘀咕|嘟囔|喃喃(?:道|说)?|"
+        r"says?|speaks?|shouts?|asks?|replies?)"
+    )
     patterns = (
         rf"{speech_marker}[^\n“”‘’\"']{{0,20}}[：:]?\s*[“\"]([^”\"\n]+)[”\"]",
         rf"{speech_marker}[^\n“”‘’\"']{{0,20}}[：:]?\s*[‘']([^’'\n]+)[’']",
@@ -2233,11 +2379,45 @@ def _clean_nested_dialogue_tags(text: str) -> str:
     return ''.join(result)
 
 
+def _extend_partial_dialogue_tag(text: str, dialogue: str, tag: str) -> str:
+    """Extend a prematurely closed dialogue tag to the source quote boundary."""
+    value = str(text)
+    source_line = str(dialogue)
+    tag_pattern = re.compile(
+        r"<d>\s*\[[A-Za-z]+\](?P<content>.*?)</d>",
+        flags=re.DOTALL,
+    )
+    for match in tag_pattern.finditer(value):
+        tagged_content = match.group("content")
+        if not tagged_content or len(tagged_content) >= len(source_line):
+            continue
+        if not source_line.startswith(tagged_content):
+            continue
+        remaining = source_line[len(tagged_content):]
+        after_tag = value[match.end():]
+        whitespace_length = len(after_tag) - len(after_tag.lstrip())
+        remaining_start = match.end() + whitespace_length
+        if not value.startswith(remaining, remaining_start):
+            continue
+        span_end = remaining_start + len(remaining)
+        return value[:match.start()] + tag + value[span_end:]
+    return value
+
+
 def _ensure_supplied_dialogues(text: str, user_prompt: str, output_language: str) -> str:
-    """Keep supplied dialogue exactly once and inside the main shot timeline."""
+    """Keep explicit dialogue exactly once and inside the main shot timeline."""
     result = str(text)
     dialogues_to_insert = []
-    for index, (dialogue, language) in enumerate(_extract_explicit_dialogues(user_prompt), start=1):
+    # Some local LLMs preserve a spoken line in the final shot but omit the
+    # required <d>[Language] tag. Recover explicitly marked speech from that
+    # final H3 text as a fallback so the continuity planner and window compiler
+    # can carry the exact line instead of reducing it to a generic speaking cue.
+    explicit_dialogues = _extract_explicit_dialogues(user_prompt)
+    for dialogue in _extract_explicit_dialogues(result):
+        if dialogue[0] not in {item[0] for item in explicit_dialogues}:
+            explicit_dialogues.append(dialogue)
+
+    for index, (dialogue, language) in enumerate(explicit_dialogues, start=1):
         tag = f"<d>[{language}]{dialogue}</d>"
         main_heading = re.search(
             r"(?:integrated_multimodal_description|detailed_description)\s*:\s*",
@@ -2252,6 +2432,10 @@ def _ensure_supplied_dialogues(text: str, user_prompt: str, output_language: str
         )
         main_end = main_start + main_end_match.start() if main_end_match else len(result)
         timeline = result[main_start:main_end]
+        # Use the original quotation marks as the speech boundary. If an LLM
+        # closed <d> at an internal Chinese period, question mark, or exclamation
+        # mark, pull the adjacent remainder back into the same dialogue tag.
+        timeline = _extend_partial_dialogue_tag(timeline, dialogue, tag)
         if tag in timeline:
             # Remove accidental duplicates outside the timeline while preserving the valid occurrence.
             prefix = result[:main_start].replace(tag, "")
@@ -2346,7 +2530,7 @@ def _ensure_fl2va_picture_labels(text: str, task: str, duration: float, output_l
 
 
 def _ensure_subject_picture_sources(text: str, media: list[dict], output_language: str) -> str:
-    """Keep each image-backed Subject definition explicitly linked to its source label."""
+    """Link image-backed Subject definitions and repair missing scene-subject definitions."""
     labels: dict[int, str] = {}
     for item in media:
         if not isinstance(item, dict) or str(item.get("kind") or "").lower() != "image":
@@ -2358,32 +2542,76 @@ def _ensure_subject_picture_sources(text: str, media: list[dict], output_languag
         return text
 
     section_match = re.search(
-        r"(?is)(?P<body>\bsubject_definitions\s*:\s*.*?)(?=\n\s*(?:summary|retention_analysis|"
-        r"detailed_description|overall_soundscape|non_diegetic_music)\s*:|$)",
+        r"(?ims)(?P<body>^[ \t]*(?:\*\*[ \t]*)?subject_definitions(?:[ \t]*\*\*)?[ \t]*:?[ \t]*\r?\n.*?)(?=^[ \t]*(?:summary|retention_analysis|"
+        r"detailed_description|overall_soundscape|non_diegetic_music)[ \t]*:?[ \t]*$|\Z)",
         str(text),
     )
     if not section_match:
         return text
 
     body = section_match.group("body")
+    picture_entry_pattern = re.compile(
+        r"<picture\s+(?P<index>\d+)(?:\s+[^>]*)?>\s*[:：]\s*"
+        r"(?P<description>.*?)"
+        r"(?=(?:<picture\s+\d+(?:\s+[^>]*)?>\s*[:：])|"
+        r"(?:\n[ \t]*<Subject\s+\d+\b[^>]*>[ \t]*[:：])|\Z)",
+        re.IGNORECASE | re.DOTALL,
+    )
+    picture_descriptions: dict[int, str] = {}
+    for entry in picture_entry_pattern.finditer(body):
+        description = entry.group("description").strip()
+        if description:
+            picture_descriptions[int(entry.group("index"))] = description
+    body = picture_entry_pattern.sub("", body)
+    body = re.sub(r"[ \t]+\n", "\n", body)
+    body = re.sub(r"\n{3,}", "\n\n", body).rstrip()
+
+    timeline_match = re.search(
+        r"(?ims)^[ \t]*(?:\*\*[ \t]*)?detailed_description(?:[ \t]*\*\*)?[ \t]*:?[ \t]*\r?\n"
+        r"(?P<body>.*?)(?=^[ \t]*(?:overall_soundscape|non_diegetic_music)[ \t]*:?[ \t]*$|\Z)",
+        str(text),
+    )
+    used_subjects = {
+        int(value) for value in re.findall(r"<Subject\s+(\d+)\b", timeline_match.group("body"), re.IGNORECASE)
+    } if timeline_match else set()
+    heading = str(output_language).lower() in {"中文", "chinese", "zh", "zh-cn"}
+    added_subject = False
+
     for index, source_label in labels.items():
-        subject_match = re.search(rf"<Subject\s+{index}\b[^>]*>", body, re.IGNORECASE)
-        if not subject_match:
+        definition_pattern = re.compile(
+            rf"(?im)^[ \t]*(?P<tag><Subject\s+{index}\b[^>]*>)"
+            rf"(?P<source>[ \t]*(?:（对应\s*<picture\s+{index}(?:\s+[^>]*)?>）|"
+            rf"\(from\s+<picture\s+{index}(?:\s+[^>]*)?>\))?)"
+            rf"[ \t]*[:：]"
+        )
+        subject_match = definition_pattern.search(body)
+        if subject_match:
+            has_source = bool(re.search(
+                rf"<picture\s+{index}(?:\s+[^>]*)?>",
+                subject_match.group("source"),
+                re.IGNORECASE,
+            ))
+            if not has_source:
+                source_note = f"（对应 {source_label}）" if heading else f" (from {source_label})"
+                insert_at = subject_match.start("tag") + len(subject_match.group("tag"))
+                body = body[:insert_at] + source_note + body[insert_at:]
             continue
-        definition_end = re.search(r"<Subject\s+\d+\b", body[subject_match.end():], re.IGNORECASE)
-        end = subject_match.end() + definition_end.start() if definition_end else len(body)
-        definition = body[subject_match.start():end]
-        if re.search(rf"<picture\s+{index}(?:\s+[^>]*)?>", definition, re.IGNORECASE):
+
+        description = picture_descriptions.get(index, "")
+        if not description and index not in used_subjects:
             continue
-        insert_at = subject_match.end()
-        tail = body[insert_at:]
-        if str(output_language).lower() in {"中文", "chinese", "zh", "zh-cn"}:
-            source_note = f"（对应 {source_label}）"
-            tail = tail.lstrip(" \t")
-        else:
-            source_note = f" (from {source_label}) "
-            tail = tail.lstrip(" \t")
-        body = body[:insert_at] + source_note + tail
+        if not description:
+            description = (
+                f"沿用 {source_label} 中可见的主体或场景特征，不新增设定。"
+                if heading else
+                f"Preserve the visible subject or scene from {source_label}; add no new traits."
+            )
+        source_note = f"（对应 {source_label}）" if heading else f" (from {source_label})"
+        body += f"\n<Subject {index}>{source_note}：{description}"
+        added_subject = True
+
+    if added_subject:
+        body += "\n\n"
 
     return str(text)[:section_match.start("body")] + body + str(text)[section_match.end("body"):]
 
@@ -2446,16 +2674,34 @@ def _request_parts(config: dict, payload: dict):
     labels = [str(item.get("label")) for item in media if item.get("label")]
     user_prompt = str(payload.get("prompt") or "")
     context = payload.get("context") if isinstance(payload.get("context"), dict) else {}
-    system = _system_prompt(
-        task,
-        duration,
-        labels,
-        str(config.get("output_language") or "English"),
-        context,
-        user_prompt,
-        str(config.get("template") or "minimax_h3"),
-        str(config.get("custom_system_prompt") or ""),
-    )
+    api_host = (urllib.parse.urlparse(str(config.get("api_url") or "")).hostname or "").lower()
+    model_name = str(config.get("model") or "").lower()
+    thinking_model = any(marker in model_name for marker in (
+        "qwen3", "deepseek", "glm-4.5", "glm-4.6", "glm-4.7", "glm-5", "hunyuan-a13b",
+    ))
+    local_llama_reasoning_model = _uses_local_llama_reasoning_api(config)
+    template = str(config.get("template") or "minimax_h3")
+    output_language = str(config.get("output_language") or "English")
+    if template.lower() == "minimax_h3" and local_llama_reasoning_model:
+        system = _system_prompt_local_llama_h3(
+            task, duration, labels, output_language, context,
+        )
+        logging.info(
+            "【UniversalDirectorConsole】本地推理模型启用精简 H3 提示：system=%d 字符，user=%d 字符。",
+            len(system),
+            len(user_prompt),
+        )
+    else:
+        system = _system_prompt(
+            task,
+            duration,
+            labels,
+            output_language,
+            context,
+            user_prompt,
+            template,
+            str(config.get("custom_system_prompt") or ""),
+        )
     parts = _user_parts(user_prompt, media, bool(config.get("read_media")))
     max_tokens = max(512, min(8192, int(config.get("max_tokens") or 4096)))
     headers = {"Content-Type": "application/json"}
@@ -2512,12 +2758,12 @@ def _request_parts(config: dict, payload: dict):
         # charging for a successful request. Prompt optimization needs the
         # final answer only, so explicitly disable thinking on this compatible
         # endpoint. Unsupported models ignore or accept this documented field.
-        api_host = urllib.parse.urlparse(str(config.get("api_url") or "")).hostname or ""
-        model_name = str(config.get("model") or "").lower()
-        siliconflow_thinking_model = any(marker in model_name for marker in (
-            "qwen3", "deepseek", "glm-4.5", "glm-4.6", "glm-4.7", "glm-5", "hunyuan-a13b",
-        ))
-        if api_host.lower() == "api.siliconflow.cn" and siliconflow_thinking_model:
+        if local_llama_reasoning_model:
+            # llama.cpp exposes reasoning_effort on its OpenAI-compatible
+            # Chat Completions endpoint. Without this, reasoning models may
+            # return only reasoning_content and leave message.content empty.
+            body["reasoning_effort"] = "none"
+        elif api_host == "api.siliconflow.cn" and thinking_model:
             body["enable_thinking"] = False
         headers["Authorization"] = f"Bearer {config['api_key']}"
         url = _endpoint(config)
@@ -2691,7 +2937,10 @@ async def _request_async(config: dict, payload: dict) -> str:
     except asyncio.CancelledError:
         raise
     except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
-        raise RuntimeError(f"API request failed: {error}") from error
+        detail = str(error).strip() or "no additional details"
+        raise RuntimeError(
+            f"API request failed ({type(error).__name__}): {detail}"
+        ) from error
     if config["protocol"] == "gemini":
         try:
             return "".join(part.get("text", "") for part in data["candidates"][0]["content"]["parts"]).strip()
@@ -2845,7 +3094,248 @@ async def _repair_output_language(text: str, config: dict, payload: dict) -> str
     return await _request_async(repair_config, repair_payload)
 
 
-async def _run_prompt_optimization(config: dict, payload: dict) -> str:
+_CONTINUITY_PLAN_REVISION = 3
+
+
+_CONTINUITY_PLAN_SYSTEM_PROMPT = """You analyze an already-written MiniMax H3 video prompt and return a compact continuity plan for splitting it into independently sampled windows.
+
+Return ONLY valid JSON, with this exact shape:
+{
+  "version": 1,
+  "duration_seconds": 15.0,
+  "shots": [
+    {
+      "number": 1,
+      "start_seconds": 0.0,
+      "end_seconds": 4.0,
+      "visual_context": "Stable scene, subject appearance, framing, and camera details needed for this shot.",
+      "opening_state": "Observable positions and states of subjects and important props at this shot's start.",
+      "beats": [
+        {
+          "start_seconds": 0.0,
+          "end_seconds": 2.0,
+          "action": "Only the action that occurs during this beat, in chronological order.",
+          "continuation_action": "How to continue this beat if a later window starts after it has already begun; do not restate its initial movement.",
+          "opening_state": "Observable state at this beat's beginning.",
+          "ending_state": "Observable state after this beat has completed.",
+          "dialogue": "Exact tagged dialogue spoken during this beat, copied verbatim from the source prompt, or an empty string.",
+          "safe_cut_after": true,
+          "repeatable": false
+        }
+      ],
+      "ending_state": "Observable subject and prop states at the end of this shot."
+    }
+  ]
+}
+
+Rules:
+- Read the whole supplied H3 prompt. Extract its actual story, never invent a new event or change the intended order.
+- Use global video seconds. The first shot starts at 0 and the last ends at the requested duration. Use explicit shot ranges when present; otherwise use cut times and infer each shot's end from the next cut or the video duration.
+- Split a shot at every meaningful action or visible-state transition. Give every shot at least one beat, but never compress several distinct actions into one beat just because they share a camera shot. In a fight, separate the initiating strike, its impact/reaction, and any follow-up grapple or exchange when the prompt describes them as distinct events. Keep events atomic: a fall, break, entry, exit, pickup, strike, block, stumble, recovery, or other state-changing action must have a clear completion point and a concrete ending_state. For an active action, use a short beat that can be continued from a known state; keep a longer beat only for a genuinely continuous action or stable hold.
+- In a fight, separate the strike from its visible impact/reaction when the source describes both. If the impact leaves a subject in a concrete stable pose or location (for example, seated against a chair, down on the floor, or thrown against a surface), mark the impact/reaction beat safe_cut_after=true even when another action follows immediately. A stable completed impact is a valid continuation point; do not treat an ongoing fight as automatically unsafe to cut.
+- When a dialogue or taunt is followed by the first major physical action, do not leave the dialogue beat as the only safe cut before that action. Prefer to also mark the first completed strike-and-impact transition safe when its ending_state is concrete, so a later window can begin from the changed physical state instead of reconstructing the pre-fight pose.
+- For each beat, opening_state and ending_state must describe concrete visible subject/prop positions and poses. A beat's opening_state is true only at that beat's start; it must never be treated as the current state at a later timestamp inside the beat.
+- Describe states, not just action verbs. If someone has fallen, the ending state must say they are already on the ground and give their final pose/location. Do not turn a completed event into a future action.
+- safe_cut_after is true only when that beat's action is complete and the resulting state is stable enough to continue from. Mark repeatable true only if the supplied prompt explicitly asks for repetition.
+- continuation_action must describe only forward progress from an already-started beat. Never restart its opening movement.
+- Copy exact tagged dialogue such as <d>[English]...</d> into the beat where it occurs. Never paraphrase, translate, duplicate, or invent dialogue; use an empty string when none is present.
+- Preserve visible entities, camera, environment, and style from the source prompt in visual_context/action. Preserve reference labels such as <Picture 1> exactly when they are operationally needed.
+- Keep every text value concise and in the same descriptive language as the source prompt. Do not include dialogue text, soundscape, or music in action beats unless the sound is synchronized with the visible action.
+- Use finite numeric timestamps, chronological non-overlapping shots, and chronological non-overlapping beats. No markdown fences, commentary, or extra keys."""
+
+
+_LOCAL_CONTINUITY_PLAN_SYSTEM_PROMPT = """Return only one valid JSON continuity plan for the supplied final H3 prompt. Use this schema:
+{"version":1,"duration_seconds":15.0,"shots":[{"start_seconds":0.0,"end_seconds":5.0,"visual_context":"Scene/framing, <=24 Chinese characters.","beats":[{"start_seconds":0.0,"end_seconds":5.0,"action":"One event, <=28 Chinese characters.","continuation_action":"Forward progress, <=20 characters.","opening_state":"Visible start, <=18 characters.","ending_state":"Visible end, <=20 characters.","dialogue":"Exact tagged dialogue or empty string.","safe_cut_after":true}]}]}
+Rules: preserve source events and order. Use global seconds; shots begin at 0, end at requested duration, and do not overlap. Split only meaningful state changes; use one beat per shot unless the source clearly contains multiple distinct actions. Each shot and beat must inherit the previous ending state; camera cuts never reset position or repeat completed actions. Keep text fields within their limits; use short, concrete phrases and do not repeat facts. Omit redundant shot-level number/opening/ending fields. Describe observable poses/positions. Set safe_cut_after=true only after a completed action leaves a stable visible state; otherwise false. Copy tagged dialogue exactly; never invent dialogue. Keep reference labels unchanged. Use the source language. Emit finite numeric times, all required beat keys, valid JSON, and no markdown or commentary."""
+
+
+def _continuity_prompt_fingerprint(text: str) -> str:
+    normalized = re.sub(r"\s+", " ", str(text or "")).strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _extract_json_object(text: str) -> dict | None:
+    value = str(text or "").strip()
+    value = re.sub(r"^```(?:json)?\s*|\s*```$", "", value, flags=re.IGNORECASE)
+    start = value.find("{")
+    if start < 0:
+        return None
+    try:
+        parsed, _end = json.JSONDecoder().raw_decode(value[start:])
+    except (json.JSONDecodeError, TypeError):
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _validate_continuity_plan(value: dict | None, duration: float) -> dict | None:
+    if not isinstance(value, dict) or int(value.get("version") or 0) != 1:
+        return None
+    try:
+        plan_duration = float(value.get("duration_seconds"))
+    except (TypeError, ValueError):
+        return None
+    if not 0 < plan_duration <= 150.0 or abs(plan_duration - float(duration)) > 0.5:
+        return None
+    shots = value.get("shots")
+    if not isinstance(shots, list) or not shots or len(shots) > 32:
+        return None
+
+    normalized_shots = []
+    previous_shot_end = 0.0
+    for index, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            return None
+        try:
+            start = float(shot.get("start_seconds"))
+            end = float(shot.get("end_seconds"))
+        except (TypeError, ValueError):
+            return None
+        if (
+            not 0 <= start < end <= plan_duration + 0.05
+            or start < previous_shot_end - 0.05
+        ):
+            return None
+        beats = shot.get("beats")
+        if not isinstance(beats, list) or not beats or len(beats) > 16:
+            return None
+        normalized_beats = []
+        previous_beat_end = start
+        for beat in beats:
+            if not isinstance(beat, dict):
+                return None
+            try:
+                beat_start = float(beat.get("start_seconds"))
+                beat_end = float(beat.get("end_seconds"))
+            except (TypeError, ValueError):
+                return None
+            action = str(beat.get("action") or "").strip()
+            ending_state = str(beat.get("ending_state") or "").strip()
+            if (
+                not start - 0.05 <= beat_start < beat_end <= end + 0.05
+                or beat_start < previous_beat_end - 0.05
+                or not action
+                or not ending_state
+            ):
+                return None
+            normalized_beats.append({
+                "start_seconds": max(start, beat_start),
+                "end_seconds": min(end, beat_end),
+                "action": action[:1200],
+                "continuation_action": str(beat.get("continuation_action") or "").strip()[:900],
+                "opening_state": str(beat.get("opening_state") or "").strip()[:600],
+                "ending_state": ending_state[:600],
+                "dialogue": str(beat.get("dialogue") or "").strip()[:1200],
+                "safe_cut_after": beat.get("safe_cut_after") is True,
+                "repeatable": beat.get("repeatable") is True,
+            })
+            previous_beat_end = beat_end
+        normalized_shots.append({
+            "number": int(shot.get("number") or index + 1),
+            "start_seconds": start,
+            "end_seconds": end,
+            "visual_context": str(shot.get("visual_context") or "").strip()[:1200],
+            "opening_state": str(shot.get("opening_state") or "").strip()[:600],
+            "beats": normalized_beats,
+            "ending_state": str(shot.get("ending_state") or "").strip()[:600],
+        })
+        previous_shot_end = end
+
+    if (
+        normalized_shots[0]["start_seconds"] > 0.25
+        or abs(normalized_shots[-1]["end_seconds"] - float(duration)) > 0.5
+    ):
+        return None
+    normalized_shots[0]["start_seconds"] = 0.0
+    if normalized_shots[-1]["end_seconds"] <= normalized_shots[-1]["start_seconds"]:
+        return None
+    return {
+        "version": 1,
+        "duration_seconds": plan_duration,
+        "shots": normalized_shots,
+    }
+
+
+async def _generate_continuity_plan(
+    prompt: str, config: dict, payload: dict,
+) -> dict | None:
+    duration = float(payload.get("duration") or 5.0)
+    local_llama_api = _uses_local_llama_reasoning_api(config)
+    plan_config = dict(config)
+    plan_config["template"] = "custom"
+    if local_llama_api:
+        plan_config["custom_system_prompt"] = _LOCAL_CONTINUITY_PLAN_SYSTEM_PROMPT
+        token_cap = 2048 if duration <= 15.0 else 4096
+        plan_config["max_tokens"] = min(
+            token_cap,
+            max(1536, int(config.get("max_tokens") or token_cap)),
+        )
+    else:
+        plan_config["custom_system_prompt"] = _CONTINUITY_PLAN_SYSTEM_PROMPT
+        plan_config["max_tokens"] = min(6144, max(2048, int(config.get("max_tokens") or 4096)))
+    plan_payload = dict(payload)
+    plan_payload["prompt"] = (
+        f"Requested video duration: {duration:.3f} seconds.\n\n"
+        "Extract a continuity plan from this final optimized MiniMax H3 prompt.\n\n"
+        "--- FINAL H3 PROMPT ---\n"
+        + str(prompt)
+    )
+    plan_payload["media"] = []
+    if local_llama_api:
+        logging.info(
+            "【UniversalDirectorConsole】本地 llama-server 使用精简连续性计划："
+            "system=%d 字符，user=%d 字符，max_tokens=%d。",
+            len(plan_config["custom_system_prompt"]),
+            len(plan_payload["prompt"]),
+            plan_config["max_tokens"],
+        )
+    last_error = "unknown error"
+    for attempt in range(1, 3):
+        try:
+            raw = await _request_async(plan_config, plan_payload)
+            plan = _validate_continuity_plan(_extract_json_object(raw), duration)
+            if plan is None:
+                last_error = "provider returned invalid JSON or a timeline that failed validation"
+            else:
+                plan["prompt_sha256"] = _continuity_prompt_fingerprint(prompt)
+                plan["planner_revision"] = _CONTINUITY_PLAN_REVISION
+                plan["output_language"] = str(config.get("output_language") or "English")
+                beat_count = sum(len(shot.get("beats") or []) for shot in plan["shots"])
+                logging.info(
+                    "【UniversalDirectorConsole】Built H3 continuity plan revision %d for %d shots "
+                    "and %d action beats over %.2f seconds.",
+                    _CONTINUITY_PLAN_REVISION,
+                    len(plan["shots"]),
+                    beat_count,
+                    plan["duration_seconds"],
+                )
+                return plan
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:
+            last_error = str(error).strip() or repr(error) or type(error).__name__
+
+        if attempt == 1:
+            if local_llama_api and "TimeoutError" in last_error:
+                logging.error(
+                    "【UniversalDirectorConsole】本地 llama-server 连续性计划请求超时；"
+                    "为避免重复占用服务，停止重试并返回提示词。"
+                )
+                return None
+            logging.warning(
+                "【UniversalDirectorConsole】H3 连续性计划第 1 次请求失败（%s），正在重试一次。",
+                last_error,
+            )
+            await asyncio.sleep(0.75)
+
+    logging.error(
+        "【UniversalDirectorConsole】H3 连续性计划两次请求均失败（%s）；"
+        "长视频 SelfLift 将在采样前停止，请重新优化提示词。",
+        last_error,
+    )
+    return None
+
+
+async def _run_prompt_optimization(config: dict, payload: dict) -> dict:
     result = await _request_async(config, payload)
     if not result:
         raise RuntimeError("API 返回了空提示词")
@@ -2863,7 +3353,10 @@ async def _run_prompt_optimization(config: dict, payload: dict) -> str:
     template = str(config.get("template") or "minimax_h3").lower()
     formatted = _strip_filenames(result)
     if template == "minimax_h3":
-        formatted = _format_prompt_sections(formatted)
+        if _uses_local_llama_reasoning_api(config):
+            formatted = _normalize_local_llama_h3_output(formatted)
+        else:
+            formatted = _format_prompt_sections(formatted)
         # 【层1防御】清洗 LLM 偶尔输出的嵌套 <d> 标签
         formatted = _clean_nested_dialogue_tags(formatted)
         formatted = _ensure_fl2va_picture_labels(
@@ -2877,18 +3370,22 @@ async def _run_prompt_optimization(config: dict, payload: dict) -> str:
             str(payload.get("prompt") or ""),
             str(config.get("output_language") or "English"),
         )
-        if str(payload.get("task") or "").upper() in {"REF2VA", "HYBRID"}:
-            media = payload.get("media") if isinstance(payload.get("media"), list) else []
-            formatted = _ensure_subject_picture_sources(
-                formatted,
-                media,
-                str(config.get("output_language") or "English"),
-            )
-        return _normalize_subject_shorthand(formatted)
+        media = payload.get("media") if isinstance(payload.get("media"), list) else []
+        formatted = _ensure_subject_picture_sources(
+            formatted,
+            media,
+            str(config.get("output_language") or "English"),
+        )
+        formatted = _normalize_subject_shorthand(formatted)
+        continuity_plan = None
+        task = str(payload.get("task") or "T2VA").upper()
+        if task in {"T2VA", "I2VA", "L2VA", "FL2VA", "REF2VA", "HYBRID", "REFMOD"}:
+            continuity_plan = await _generate_continuity_plan(formatted, config, payload)
+        return {"prompt": formatted, "continuity_plan": continuity_plan}
     if template == "image":
         formatted = _format_prompt_sections(formatted)
-        return _normalize_subject_shorthand(formatted)
-    return _cleanup_generic_prompt(formatted)
+        return {"prompt": _normalize_subject_shorthand(formatted), "continuity_plan": None}
+    return {"prompt": _cleanup_generic_prompt(formatted), "continuity_plan": None}
 
 
 def _register_optimizer_task(request_id: str, task: asyncio.Task, cancel_event: threading.Event) -> None:
@@ -2911,11 +3408,16 @@ async def optimize_prompt(request):
         task = asyncio.create_task(_run_prompt_optimization(config, payload))
         if request_id:
             _register_optimizer_task(request_id, task, cancel_event)
-        formatted = await task
-        return web.json_response({"prompt": formatted})
+        result = await task
+        return web.json_response(result)
     except asyncio.CancelledError:
         return web.json_response({"error": "提示词优化已取消"}, status=499)
     except Exception as error:
+        logging.error(
+            "【UniversalDirectorConsole】提示词优化失败（%s）：%s",
+            type(error).__name__,
+            str(error).strip() or "无补充信息",
+        )
         return web.json_response({"error": str(error)}, status=400)
     finally:
         if request_id:
@@ -2953,10 +3455,16 @@ async def prompt_optimization_status(request):
     _ACTIVE_REQUESTS.pop(request_id, None)
     _ACTIVE_CANCEL_EVENTS.pop(request_id, None)
     try:
-        return web.json_response({"status": "success", "prompt": task.result()})
+        result = task.result()
+        return web.json_response({"status": "success", **result})
     except asyncio.CancelledError:
         return web.json_response({"error": "提示词优化已取消"}, status=499)
     except Exception as error:
+        logging.error(
+            "【UniversalDirectorConsole】提示词优化失败（%s）：%s",
+            type(error).__name__,
+            str(error).strip() or "无补充信息",
+        )
         return web.json_response({"error": str(error)}, status=400)
 
 

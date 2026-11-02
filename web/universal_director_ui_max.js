@@ -1387,6 +1387,9 @@ function createPanel(node) {
             template: templateSelect.value,
             duration: readDuration(),
             optimizer: hasValidConfig ? optimizerSettings : null,
+            // The H3 continuity plan follows the optimized prompt as private node metadata.
+            // It is never inserted into the text sent to H3.
+            continuityPlan: optimizerCache?.continuityPlan || null,
             segments: segments,
             activeSegmentIndex: activeSegmentIndex,
             mediaSegments: mediaSegments,
@@ -4241,10 +4244,20 @@ function createPanel(node) {
             }
         }
         const signature = computeContextSignature(specs);
+        const continuityPlanRequired = viewMode === "video" && effectiveTemplate() === "minimax_h3";
+        const hasContinuityPlan = (cache) => !!(
+            cache?.continuityPlan
+            && typeof cache.continuityPlan === "object"
+            && Array.isArray(cache.continuityPlan.shots)
+            && cache.continuityPlan.planner_revision === 3
+            && cache.continuityPlan.prompt_sha256
+        );
 
         // 缓存命中：素材/模板/配置都没动
         if (optimizerCache && optimizerCache.signature === signature) {
-            if (before === optimizerCache.originalPrompt) {
+            const cacheHasPlan = hasContinuityPlan(optimizerCache);
+            const cacheUsable = !continuityPlanRequired || cacheHasPlan;
+            if (cacheUsable && before === optimizerCache.originalPrompt) {
                 // 当前是原文 → 直接展示上次的优化结果，不调用 API。
                 prompt.value = optimizerCache.result; renderRich();
                 optimizerBefore = optimizerCache.originalPrompt;
@@ -4254,20 +4267,39 @@ function createPanel(node) {
                 persist();
                 return true;
             }
-            if (before === optimizerCache.result) {
+            if (cacheUsable && before === optimizerCache.result) {
                 // 已经在展示优化稿，什么都不用做。
                 return true;
+            }
+            if (continuityPlanRequired && !cacheHasPlan && before === optimizerCache.result) {
+                // Upgrade an old prompt-only cache from its original natural-language input.
+                const originalPrompt = String(optimizerCache.originalPrompt || "").trim();
+                if (originalPrompt && originalPrompt !== before) {
+                    prompt.value = originalPrompt;
+                    modeState[currentSlot()].original = originalPrompt;
+                    promptState = "original";
+                    renderRich();
+                    updateOptimizeButton();
+                    persist();
+                    return runOptimization();
+                }
+                // If the old cache has no recoverable source prompt, optimize the visible text below.
             }
         }
         // 【历史栈复用】当前缓存对不上，但历史栈里有匹配当前大白话+signature的版本 → 直接复用
         {
             const stack = modeState[currentSlot()].history || [];
-            const hit = stack.find(e => e.originalPrompt === before && e.signature === signature);
+            const hit = stack.find(e =>
+                e.originalPrompt === before
+                && e.signature === signature
+                && (!continuityPlanRequired || hasContinuityPlan(e))
+            );
             if (hit) {
                 optimizerCache = {
                     signature: hit.signature,
                     originalPrompt: hit.originalPrompt,
-                    result: hit.result
+                    result: hit.result,
+                    continuityPlan: hit.continuityPlan || null,
                 };
                 modeState[currentSlot()].cache = optimizerCache;
                 prompt.value = hit.result; renderRich();
@@ -4333,7 +4365,12 @@ function createPanel(node) {
             };
             const data = await runOptimizationTask(body, optimizerAbort.signal);
             optimizerBefore = before;
-            optimizerCache = { signature, originalPrompt: before, result: data.prompt };
+            optimizerCache = {
+                signature,
+                originalPrompt: before,
+                result: data.prompt,
+                continuityPlan: data.continuity_plan || null,
+            };
             modeState[currentSlot()].cache = optimizerCache;
             // 【历史版本】每次真正优化成功（非缓存命中）后追加，上限 3 条，与栈顶去重
             {
@@ -4347,6 +4384,7 @@ function createPanel(node) {
                     signature,
                     originalPrompt: before,
                     result: data.prompt,
+                    continuityPlan: data.continuity_plan || null,
                     mediaSnapshot: [...media.entries()].map(([s, e]) => [s, e.kind, e.name]),
                 };
                 if (!top || top.result !== newEntry.result || top.signature !== newEntry.signature) {
@@ -4727,10 +4765,6 @@ function createPanel(node) {
                 api_key: keyInput.value,
                 has_api_key: !!keyInput.value,
             };
-            // 保险：选了本地模型就强制切本地模式，防止"优化方式"没切导致保存成 api。
-            if (body.local_model && body.mode !== "local") {
-                body.mode = "local";
-            }
             try {
                 await api.fetchApi(`${OPTIMIZER_ROUTE}/config`, {
                     method: "POST",

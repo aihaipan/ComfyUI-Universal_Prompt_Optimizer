@@ -4039,10 +4039,6 @@ function createPanel(node) {
                 api_key: keyInput.value,
                 has_api_key: !!keyInput.value,
             };
-            // 保险：选了本地模型就强制切本地模式，防止"优化方式"没切导致保存成 api。
-            if (body.local_model && body.mode !== "local") {
-                body.mode = "local";
-            }
             try {
                 await api.fetchApi(`${OPTIMIZER_ROUTE}/config`, {
                     method: "POST",

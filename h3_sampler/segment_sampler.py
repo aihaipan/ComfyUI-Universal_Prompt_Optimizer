@@ -7,6 +7,7 @@ import gc
 import time
 
 import copy
+import hashlib
 import json
 import re
 from functools import lru_cache
@@ -557,6 +558,351 @@ def _strip_picture_reference_markup(prompt: str) -> str:
     return re.sub(r"[ \t]{2,}", " ", prompt)
 
 
+def _inject_axis_continuity_instruction(prompt: str) -> str:
+    """Add a screen-space/180-degree rule to every H3 prompt path."""
+    text = str(prompt or "")
+    if re.search(r"180\s*[- ]?degree|180\s*度|180度轴线", text, re.IGNORECASE):
+        return text
+    if re.search(r"[\u3400-\u9fff]", text):
+        instruction = (
+            "空间连续性硬规则：多人对峙或互动时，在首个清晰双人画面中确立动作轴和每个人物的画面左右位置，"
+            "后续镜头始终保持该左右关系、人物朝向和移动方向。摄影机保持在动作轴同一侧，不得越轴、镜像画面，"
+            "也不得在没有连续过渡的切镜中交换人物左右位置。只有提示词明确描述并连续展示人物穿越动作轴时才可换边；"
+            "若提示词明确要求越轴环绕，必须连续平滑地展示镜头绕行和左右关系变化，禁止瞬间反转。"
+        )
+    else:
+        instruction = (
+            "Hard spatial-continuity rule: in multi-person interactions, establish the action axis and each subject's "
+            "screen-left/right position in the first clear two-subject shot, then preserve those sides, facing directions, "
+            "and travel directions in every later shot. Keep the camera on the same side of the axis; do not cross it, "
+            "mirror the image, or swap screen positions across a cut without a continuous transition. A subject may change "
+            "sides only when the prompt explicitly describes and continuously shows that crossing. If an orbit across the "
+            "axis is explicitly requested, show the camera crossing smoothly and continuously; never reverse positions in a jump cut."
+        )
+    heading = re.compile(r"(?im)^\s*detailed_description\s*[:：]\s*")
+    match = heading.search(text)
+    if match:
+        return text[:match.end()] + "\n" + instruction + "\n" + text[match.end():]
+    return text.rstrip() + "\n\n" + instruction + "\n"
+
+
+def _continuity_prompt_fingerprint(prompt: str) -> str:
+    normalized = re.sub(r"\s+", " ", str(prompt or "")).strip()
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+def _continuity_plan_safe_boundaries(continuity_plan: dict) -> tuple[int, ...]:
+    boundaries = set()
+    for shot in continuity_plan.get("shots") or []:
+        for beat in shot.get("beats") or []:
+            if beat.get("safe_cut_after"):
+                try:
+                    boundaries.add(round(float(beat["end_seconds"]) * H3_FPS))
+                except (KeyError, TypeError, ValueError):
+                    continue
+    return tuple(sorted(value for value in boundaries if value > 0))
+
+
+def _continuity_state_at(continuity_plan: dict, time_seconds: float) -> str:
+    completed_state = ""
+    for shot in continuity_plan.get("shots") or []:
+        try:
+            shot_start = float(shot["start_seconds"])
+            shot_end = float(shot["end_seconds"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if time_seconds < shot_start:
+            break
+        if time_seconds < shot_end:
+            completed_in_shot = ""
+            for beat in shot.get("beats") or []:
+                try:
+                    beat_start = float(beat["start_seconds"])
+                    beat_end = float(beat["end_seconds"])
+                except (KeyError, TypeError, ValueError):
+                    continue
+                if beat_end <= time_seconds:
+                    completed_state = str(beat.get("ending_state") or completed_state)
+                    completed_in_shot = completed_state or completed_in_shot
+                elif beat_start <= time_seconds < beat_end:
+                    opening_state = str(
+                        beat.get("opening_state")
+                        or completed_in_shot
+                        or shot.get("opening_state")
+                        or completed_state
+                    )
+                    if time_seconds <= beat_start + 0.05:
+                        return opening_state
+                    action = str(
+                        beat.get("continuation_action") or beat.get("action") or ""
+                    ).strip()
+                    ending_state = str(beat.get("ending_state") or shot.get("ending_state") or "").strip()
+                    output_language = str(continuity_plan.get("output_language") or "").strip().lower()
+                    if output_language in {"中文", "chinese", "zh", "zh-cn"}:
+                        return (
+                            f"动作已经开始：{action}。当前时间已越过该动作的起始状态“{opening_state}”，"
+                            f"并正朝结束状态“{ending_state}”推进。当前具体姿势以重叠区上一窗口的 latent 为准；"
+                            "不得恢复到动作起始姿势或重演动作开头。"
+                        )
+                    return (
+                        f"The action is already underway: {action}. This time is past its opening state "
+                        f"({opening_state}) and is progressing toward its ending state ({ending_state}). "
+                        "Use the previous window's overlapping latent as the source of the exact current pose; "
+                        "do not reset to the action's opening pose or replay its beginning."
+                    )
+            return completed_in_shot or str(shot.get("opening_state") or completed_state)
+        completed_state = str(shot.get("ending_state") or completed_state)
+    return completed_state
+
+
+def _compile_continuity_window_prompt(
+    prompt: str,
+    continuity_plan: dict,
+    window_start: float,
+    window_end: float,
+    overlap_frames: int,
+    continuation: bool,
+) -> tuple[str, int] | None:
+    section_pattern = re.compile(
+        r"(?im)^\s*(subject_definitions|summary|retention_analysis|"
+        r"detailed_description|integrated_multimodal_description|"
+        r"overall_soundscape|non_diegetic_music)\s*[:：][ \t]*\r?$"
+    )
+    sections = list(section_pattern.finditer(prompt))
+    if not sections:
+        return None
+
+    action_start = window_start + (overlap_frames / H3_FPS if continuation else 0.0)
+    output_language = str(continuity_plan.get("output_language") or "").strip().lower()
+    is_chinese = (
+        output_language in {"中文", "chinese", "zh", "zh-cn"}
+        if output_language else
+        bool(re.search(r"[\u3400-\u9fff]", prompt))
+    )
+    carried_state = _continuity_state_at(continuity_plan, window_start)
+    opening_state = _continuity_state_at(
+        continuity_plan, action_start if continuation else window_start
+    )
+    if is_chinese:
+        opening_instruction = (
+            f"这是同一条连续视频的后续窗口，覆盖全局时间 {window_start:.2f}-{window_end:.2f} 秒。"
+            f"窗口开头承接的当前画面状态：{opening_state or '沿用上一窗口最后一帧中的人物和场景状态'}。"
+            "已完成的动作只作为当前状态，不得重新执行；若一个动作仍在进行，从前窗承接的实际状态继续，"
+            "不得退回该动作的起始姿势；重叠区只保持承接状态。时间范围是严格边界，"
+            "后续动作不得提前发生；未到动作起始时间时保持当前状态。"
+            "多人互动时严格遵守180度轴线：沿用前窗和前镜头确立的动作轴、人物画面左/右位置、朝向及移动方向；"
+            "摄影机始终留在动作轴同一侧，不得越轴、镜像画面或交换人物左右位置。"
+            "只有提示词明确描述并连续展示人物穿越轴线时，才允许人物换边；"
+            "若提示词明确要求越轴环绕，必须连续展示平滑绕行和随之发生的左右关系变化，禁止瞬间反转。"
+        ) if continuation else (
+            f"这是视频的首个窗口，覆盖全局时间 {window_start:.2f}-{window_end:.2f} 秒。"
+            f"首帧已经存在的画面状态：{opening_state or '按第一镜头明确描述呈现人物与场景'}。"
+            "先呈现该首帧状态，再按时间执行本窗口列出的事件；不得添加计划中没有的入场、钻出或躲藏动作。"
+            "时间范围是严格边界，后续动作不得提前发生；未到动作起始时间时保持当前状态。"
+            "每个动作完成后保持写明的结束状态。若提示词未指定站位，就在首个清晰双人画面中建立稳定的动作轴和人物左右位置。"
+            "后续镜头严格遵守180度轴线：摄影机只在轴线同侧平移、推拉或跟拍，不得越轴、镜像画面或交换人物左右位置。"
+            "只有提示词明确描述并连续展示人物穿越轴线时，才允许人物换边；"
+            "若提示词明确要求越轴环绕，必须连续展示平滑绕行和随之发生的左右关系变化，禁止瞬间反转。"
+        )
+    else:
+        opening_instruction = (
+            f"This is a later window in the same continuous video, covering global time "
+            f"{window_start:.2f}-{window_end:.2f} seconds. Its carried opening state is: "
+            f"{opening_state or 'continue from the previous window final frame'}. "
+            "Completed actions are state context only and must not be performed again; "
+            "if an action is still in progress, continue from the actual carried state without "
+            "resetting to that action's initial pose; the overlap preserves the carried state. "
+            "Timed ranges are hard boundaries: do not start later actions early; preserve the "
+            "current state until the next action's start time. In every multi-person interaction, "
+            "obey the 180-degree rule: preserve the established action axis, each subject's screen-left/right "
+            "position, facing, and direction of travel. Keep the camera on the same side of the axis; "
+            "never cross it, mirror the image, or swap the subjects' screen positions. Allow a subject to "
+            "change sides only when the prompt explicitly describes and continuously shows that crossing. "
+            "If the prompt explicitly requires an orbit across the axis, show the camera crossing as a "
+            "continuous smooth move and update screen positions gradually; never reverse them in a jump cut."
+        ) if continuation else (
+            f"This is the first window, covering global time {window_start:.2f}-{window_end:.2f} "
+            f"seconds. The image state already present in its first frame is: "
+            f"{opening_state or 'show the subjects and setting as specified at the start of the first shot'}. "
+            "Establish this opening state before advancing through the listed events. Do not add "
+            "an unplanned entrance, emergence, or hiding action. Land on each stated ending "
+            "state after its action is complete. Timed ranges are hard boundaries: do not start "
+            "later actions early; preserve the current state until the next action's start time. "
+            "If the prompt leaves blocking unspecified, establish a stable action axis and screen-left/right "
+            "positions in the first clear two-subject shot. Obey the 180-degree rule in all later shots: "
+            "keep the camera on the same side of the axis; do not cross it, mirror the image, or swap "
+            "subject positions. Permit a side change only when the prompt explicitly describes and "
+            "continuously shows a subject crossing the axis. If the prompt explicitly requires an orbit "
+            "across the axis, show it as a continuous smooth move with a gradual screen-position change, "
+            "never as a jump reversal."
+        )
+
+    compiled_shots = []
+    source_shots = continuity_plan.get("shots") or []
+    included = 0
+    suppressed_dialogue_count = 0
+    for shot in source_shots:
+        try:
+            shot_start = float(shot["start_seconds"])
+            shot_end = float(shot["end_seconds"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        shot_details = []
+        shot_clip_start = window_end
+        shot_clip_end = window_start
+        visual_context = str(shot.get("visual_context") or "").strip()
+        if (
+            continuation
+            and overlap_frames > 0
+            and shot_start <= window_start < shot_end
+        ):
+            shot_clip_start = window_start
+            shot_clip_end = min(window_end, action_start)
+            state_text = carried_state or (
+                "保持前一窗口尾帧中的人物姿势、道具位置和场景状态。"
+                if is_chinese else
+                "Preserve the subject pose, prop positions, and scene state from the previous window's final frame."
+            )
+            shot_details.append(
+                (
+                    f"开场重叠区只延续既有画面状态，不重演前窗动作。{state_text}"
+                    if is_chinese else
+                    f"Carry the existing visual state through the opening overlap; do not replay an earlier action. {state_text}"
+                )
+            )
+        for beat in shot.get("beats") or []:
+            try:
+                beat_start = float(beat["start_seconds"])
+                beat_end = float(beat["end_seconds"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            clipped_start = max(beat_start, action_start)
+            clipped_end = min(beat_end, window_end)
+            if clipped_end <= clipped_start:
+                continue
+
+            if continuation and beat_start < action_start:
+                description = str(beat.get("continuation_action") or "").strip()
+                if not description:
+                    from_state = str(beat.get("opening_state") or shot.get("opening_state") or "")
+                    to_state = str(beat.get("ending_state") or shot.get("ending_state") or "")
+                    if is_chinese:
+                        description = (
+                            f"从已开始的状态继续向前发展，从“{from_state}”推进到“{to_state}”，"
+                            "不要重新开始这个动作。"
+                        )
+                    else:
+                        description = (
+                            f"Continue the in-progress action forward from {from_state} toward {to_state}; "
+                            "do not restart its initial movement."
+                        )
+            else:
+                description = str(beat.get("action") or "").strip()
+            if not description:
+                continue
+
+            shot_details.append(description)
+            dialogue = str(beat.get("dialogue") or "").strip()
+            if dialogue:
+                if continuation and beat_start < action_start:
+                    suppressed_dialogue_count += 1
+                    shot_details.append(
+                        "这段对白已在前一窗口开始；本窗口不得重说整句或重启对白，"
+                        "只承接当前画面与动作。"
+                        if is_chinese else
+                        "This dialogue began in the preceding window. Do not repeat the full line or restart it; "
+                        "continue only the carried visual action."
+                    )
+                else:
+                    shot_details.append(
+                        f"保留这段动作中的原始对白，不改写：{dialogue}"
+                        if is_chinese else
+                        f"Preserve this exact dialogue during the beat without rewriting it: {dialogue}"
+                    )
+            ending_state = str(beat.get("ending_state") or "").strip()
+            if ending_state and beat_end <= window_end + 0.001:
+                if is_chinese:
+                    shot_details.append(f"动作完成后保持以下状态：{ending_state}。")
+                else:
+                    shot_details.append(f"After this action, preserve this completed state: {ending_state}.")
+            shot_clip_start = min(shot_clip_start, clipped_start)
+            shot_clip_end = max(shot_clip_end, clipped_end)
+            included += 1
+
+        if shot_details:
+            if visual_context:
+                shot_details.insert(0, visual_context)
+            local_start = max(0.0, shot_clip_start - window_start)
+            local_end = min(window_end - window_start, shot_clip_end - window_start)
+            compiled_shots.append(
+                f"[Shot {len(compiled_shots) + 1}] {local_start:.2f}s-{local_end:.2f}s: "
+                + " ".join(shot_details)
+            )
+
+    if not compiled_shots:
+        fallback = (
+            f"[Shot 1] 0.00s-{max(0.01, window_end - window_start):.2f}s: "
+            + (
+                f"保持当前状态，不执行已完成动作。{opening_state}"
+                if is_chinese else
+                f"Preserve the current state and perform no completed action again. {opening_state}"
+            )
+        )
+        compiled_shots.append(fallback)
+
+    if suppressed_dialogue_count:
+        logging.info(
+            "【UniversalDirectorConsole】续窗抑制了 %d 条已开始对白的整句重放。",
+            suppressed_dialogue_count,
+        )
+
+    main_name = (
+        "detailed_description"
+        if any(section.group(1).lower() == "detailed_description" for section in sections)
+        else "integrated_multimodal_description"
+    )
+    main_body = opening_instruction + "\n" + "\n".join(compiled_shots)
+    overrides = {main_name: main_body}
+    if main_name == "detailed_description" and any(
+        section.group(1).lower() == "integrated_multimodal_description" for section in sections
+    ):
+        overrides["integrated_multimodal_description"] = (
+            "See detailed_description for the sole visual action timeline."
+            if not is_chinese else "视觉动作时间线仅以 detailed_description 为准。"
+        )
+    if "summary" in {section.group(1).lower() for section in sections}:
+        overrides["summary"] = opening_instruction
+
+    if continuation and "retention_analysis" in {
+        section.group(1).lower() for section in sections
+    }:
+        for section_index, section in enumerate(sections):
+            if section.group(1).lower() == "retention_analysis":
+                body_start = section.end()
+                body_end = sections[section_index + 1].start() if section_index + 1 < len(sections) else len(prompt)
+                original_body = prompt[body_start:body_end].strip()
+                continuity_rule = (
+                    "参考图只用于保持人物身份与外观，不得恢复较早的姿势或道具状态。"
+                    if is_chinese else
+                    "References preserve identity and appearance only; do not restore an earlier pose or prop state."
+                )
+                overrides["retention_analysis"] = (
+                    original_body + "\n" + continuity_rule
+                ).strip()
+                break
+
+    first_heading = sections[0].start()
+    prefix = prompt[:first_heading] if not continuation else ""
+    parts = [prefix]
+    for index, section in enumerate(sections):
+        name = section.group(1).lower()
+        body_start = section.end()
+        body_end = sections[index + 1].start() if index + 1 < len(sections) else len(prompt)
+        body = overrides.get(name, prompt[body_start:body_end].strip())
+        parts.append(f"{name}:\n{body.strip()}\n")
+    return "\n".join(part for part in parts if part), included
+
+
 def _selflift_shot_boundaries(prompt: str) -> tuple[int, ...]:
     shot_pattern = re.compile(
         r"\[Shot\s+\d+\]\s*(\d+(?:\.\d+)?)\s*(?:s|秒)\s*[-–]\s*"
@@ -575,15 +921,34 @@ def _selflift_window_plan(
     max_window_frames: int,
     overlap_frames: int,
     shot_boundaries: tuple[int, ...],
+    prefer_cut_alignment: bool | None = None,
+    prefer_late_cuts: bool = False,
 ) -> list[tuple[int, int]]:
     valid_cuts = range(5, total_frames, 17)
     minimum_window_frames = 56
     boundaries = tuple(value for value in shot_boundaries if 0 < value < total_frames)
     plans: dict[int, tuple[int, int, int, tuple[int, ...]]] = {}
-    preserve_shot_cuts = bool(boundaries and overlap_frames < 22)
+    preserve_shot_cuts = (
+        bool(boundaries and overlap_frames < 22)
+        if prefer_cut_alignment is None
+        else bool(boundaries and prefer_cut_alignment)
+    )
 
     def score(plan):
         window_count, cut_distance_total, squared_window_total, _ = plan
+        if prefer_late_cuts:
+            # With a continuity plan, let the first window establish as much
+            # of the story transition as the VRAM window limit allows. A
+            # nominally "safe" cut immediately before the first strike can
+            # leave the next window anchored in the pre-action pose. Among
+            # plans using the fewest windows, prefer later H3-aligned cuts;
+            # the continuation compiler can resume an in-progress beat.
+            return (
+                window_count,
+                tuple(-cut for cut in plan[3]),
+                cut_distance_total,
+                squared_window_total,
+            )
         if preserve_shot_cuts:
             return cut_distance_total, window_count, squared_window_total
         return window_count, cut_distance_total, squared_window_total
@@ -645,6 +1010,7 @@ def _selflift_window_plan(
 
 def _selflift_shot_aligned_windows(
     finite: dict, max_window_frames: int, overlap_frames: int,
+    continuity_plan: dict | None = None,
 ):
     prompts = finite.get("prompts") or []
     if not prompts:
@@ -652,7 +1018,10 @@ def _selflift_shot_aligned_windows(
     total_frames = int(finite.get("target_output_frames") or 0)
     if total_frames <= max_window_frames:
         return None
-    boundaries = _selflift_shot_boundaries(str(prompts[0]))
+    semantic_boundaries = _continuity_plan_safe_boundaries(continuity_plan or {})
+    boundaries = semantic_boundaries
+    if not boundaries:
+        boundaries = _selflift_shot_boundaries(str(prompts[0]))
     if not boundaries:
         return None
     return _selflift_window_plan(
@@ -660,6 +1029,8 @@ def _selflift_shot_aligned_windows(
         max_window_frames,
         overlap_frames,
         boundaries,
+        prefer_cut_alignment=not bool(semantic_boundaries),
+        prefer_late_cuts=bool(continuity_plan),
     )
 
 
@@ -850,6 +1221,7 @@ def _selflift_window_overlap(
 
 def _split_long_single_selflift_plan(
     finite: dict, max_window_frames: int, overlap_frames: int = 22,
+    continuity_plan: dict | None = None,
 ) -> dict:
     if finite.get("mode") != "single_segment" or not finite.get("second_pass"):
         return finite
@@ -861,6 +1233,8 @@ def _split_long_single_selflift_plan(
     if max_window_frames < 56 or (max_window_frames - 5) % 17:
         raise ValueError("SelfLift internal window size must be H3-aligned and at least 56 frames")
 
+    uses_continuity_plan = bool(continuity_plan and continuity_plan.get("shots"))
+
     base_plan = _finite_plan_for_segment(finite, 1)
     selection = base_plan["timeline"].get("selection") or {}
     selection_start = max(0.0, float(selection.get("start") or 0.0))
@@ -868,7 +1242,7 @@ def _split_long_single_selflift_plan(
     if overlap_frames not in {5, 22}:
         raise ValueError("SelfLift internal overlap must be 5 or 22 H3-aligned frames")
     shot_aligned_windows = _selflift_shot_aligned_windows(
-        finite, max_window_frames, overlap_frames
+        finite, max_window_frames, overlap_frames, continuity_plan
     )
     if shot_aligned_windows is not None:
         windows = shot_aligned_windows
@@ -917,6 +1291,7 @@ def _split_long_single_selflift_plan(
         target_output_frames=total_frames,
         selflift_cut_frames=[end for _, end in windows[:-1]],
         selflift_shot_aligned=shot_aligned_windows is not None,
+        selflift_continuity_plan_used=uses_continuity_plan,
         selflift_aligned_cut_frames=(
             [end for _, end in windows[:-1]]
             if shot_aligned_windows is not None else []
@@ -1064,6 +1439,37 @@ class MiniMaxH3FiniteLatentContinuation(io.ComfyNode):
             model, masked_target, sigmas, prefix_steps=details["video_tokens"]
         )
         return io.NodeOutput(positive, masked_target, details["frames"], patched_model)
+
+
+class MiniMaxH3ContinuationGuideFrame(io.ComfyNode):
+    """Select the prior window frame aligned with the start of its overlap."""
+
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id="UniversalH3ContinuationGuideFrame",
+            display_name="MiniMax H3 Continuation Guide Frame (Internal)",
+            category="MiniMax H3/Internal",
+            is_dev_only=True,
+            inputs=[
+                io.Image.Input("images"),
+                io.Int.Input("overlap_frames", default=22, min=0, max=3592),
+            ],
+            outputs=[io.Image.Output(display_name="Aligned Continuation Frame")],
+        )
+
+    @classmethod
+    def execute(cls, images, overlap_frames):
+        if not torch.is_tensor(images) or images.ndim != 4 or images.shape[0] < 1:
+            raise ValueError("Continuation guide selection requires a non-empty IMAGE batch")
+        frame_index = max(0, int(images.shape[0]) - max(0, int(overlap_frames)))
+        logging.info(
+            "【UniversalDirectorConsole】续窗参考帧已对齐：帧 %d/%d，重叠 %d 帧。",
+            frame_index,
+            int(images.shape[0]),
+            int(overlap_frames),
+        )
+        return io.NodeOutput(images[frame_index:frame_index + 1])
 
 
 class MiniMaxH3LockedAudioSlice(io.ComfyNode):
@@ -1954,6 +2360,7 @@ class UniversalSegmentSampler(io.ComfyNode):
         low_vram_window_overlap_frames=5,
         continuation_tail_frame_guide=False,
         continuation_state_summary=False,
+        continuity_plan_json="",
         refine_width=None, refine_height=None,
     ):
         from . import inject_internal_nodes
@@ -2003,6 +2410,54 @@ class UniversalSegmentSampler(io.ComfyNode):
         sampler = KSamplerSelect().get_sampler(sampler_name)[0]
         sigmas = BasicScheduler().get_sigmas(model, scheduler, steps, denoise)[0]
         finite = _require_finite_plan(finite_plan)
+        continuity_plan = None
+        if continuity_plan_json:
+            try:
+                candidate_plan = (
+                    json.loads(continuity_plan_json)
+                    if isinstance(continuity_plan_json, str)
+                    else continuity_plan_json
+                )
+                source_prompt = str((finite.get("prompts") or [""])[0])
+                if (
+                    isinstance(candidate_plan, dict)
+                    and isinstance(candidate_plan.get("shots"), list)
+                    and candidate_plan.get("shots")
+                    and candidate_plan.get("planner_revision") == 3
+                    and candidate_plan.get("prompt_sha256")
+                    == _continuity_prompt_fingerprint(source_prompt)
+                ):
+                    continuity_plan = candidate_plan
+                    logging.info(
+                        "【UniversalDirectorConsole】已加载与当前优化稿匹配的 H3 连续性计划：%d 个镜头。",
+                        len(continuity_plan["shots"]),
+                    )
+                    for shot in continuity_plan["shots"]:
+                        beat_summary = "; ".join(
+                            f"{float(beat['start_seconds']):.2f}-{float(beat['end_seconds']):.2f}s "
+                            f"safe={bool(beat.get('safe_cut_after'))} "
+                            f"end={str(beat.get('ending_state') or '').strip()[:70]} "
+                            f"action={str(beat.get('action') or '').strip()[:90]}"
+                            for beat in shot.get("beats") or []
+                        )
+                        logging.info(
+                            "【UniversalDirectorConsole】H3 连续性事件时间线 Shot %d %.2f-%.2fs：%s",
+                            int(shot.get("number") or 0),
+                            float(shot["start_seconds"]),
+                            float(shot["end_seconds"]),
+                            beat_summary,
+                        )
+                else:
+                    logging.warning(
+                        "【UniversalDirectorConsole】H3 连续性计划与当前提示词不匹配或无效，"
+                        "已拒绝该计划；长视频 SelfLift 会在采样前停止。请重新优化当前提示词。"
+                    )
+            except (TypeError, ValueError, json.JSONDecodeError) as error:
+                logging.warning(
+                    "【UniversalDirectorConsole】无法读取 H3 连续性计划；"
+                    "长视频 SelfLift 会在采样前停止：%s",
+                    error,
+                )
         low_vram_multi_window = False
         if (
             exec_mode == "full"
@@ -2019,17 +2474,25 @@ class UniversalSegmentSampler(io.ComfyNode):
             )
             original_count = int(finite["segment_count"])
             finite = _split_long_single_selflift_plan(
-                finite, window_limit, window_overlap
+                finite, window_limit, window_overlap, continuity_plan
             )
+            if finite["segment_count"] > 1 and continuity_plan is None:
+                raise ValueError(
+                    "【UniversalDirectorConsole】长视频 SelfLift 未收到与当前提示词匹配的 H3 连续性计划，"
+                    "已在采样前停止以避免错误分窗。请重新优化当前提示词后再生成。"
+                )
             low_vram_multi_window = (
                 total_memory < 14 * 1024 ** 3 and int(finite["segment_count"]) >= 3
             )
             if finite["segment_count"] != original_count:
                 cut_frames = finite.get("selflift_cut_frames") or []
                 if cut_frames and finite.get("selflift_shot_aligned"):
-                    cut_status = (
-                        "，分镜对齐切点 " + "、".join(map(str, cut_frames)) + " 帧"
+                    cut_description = (
+                        "连续性计划优先后置切点"
+                        if finite.get("selflift_continuity_plan_used")
+                        else "分镜对齐切点"
                     )
+                    cut_status = "，" + cut_description + " " + "、".join(map(str, cut_frames)) + " 帧"
                 elif cut_frames:
                     cut_status = (
                         "，自动窗口切点 " + "、".join(map(str, cut_frames))
@@ -2051,8 +2514,8 @@ class UniversalSegmentSampler(io.ComfyNode):
             if low_vram_multi_window:
                 logging.info(
                     "【UniversalDirectorConsole】低显存多窗参考策略："
-                    "首窗保留图片 latent 参考，后续 %d 个窗口仅保留 Qwen 图片视觉语义，"
-                    "避免重复注入参考图 latent。",
+                    "首窗保留图片 latent 与 Qwen 参考，后续 %d 个窗口不再注入初始图片参考，"
+                    "依靠文字身份定义与前窗 latent 承接状态。",
                     int(finite["segment_count"]) - 1,
                 )
         graph = GraphBuilder()
@@ -2103,12 +2566,23 @@ class UniversalSegmentSampler(io.ComfyNode):
             overlap = int(finite.get("segment_overlaps", [overlap] * finite["segment_count"])[index])
             segment_plan = _finite_plan_for_segment(finite, number)
             internal_window = finite.get("mode") == "selflift_internal_windows"
+            continuity_window_continuation = bool(
+                continuity_plan is not None and internal_window and index > 0
+            )
             include_image_latent_refs = not (
                 low_vram_multi_window and internal_window and index > 0
             )
             include_image_qwen_refs = include_image_latent_refs
+            if continuity_window_continuation:
+                # Re-encoding the original still references at each window can
+                # pull H3 back toward an earlier pose/action. Keep Qwen's
+                # identity/appearance context, but disable image-latent refs;
+                # the overlap frame and latent carry the current pose/state.
+                include_image_latent_refs = False
+                include_image_qwen_refs = not low_vram_multi_window
             continuation_frame = None
             window_seed = int(seed)
+            continuity_compiled = False
             if internal_window:
                 window_seed = (window_seed + index) % (1 << 64)
                 timeline_start = float(
@@ -2117,32 +2591,83 @@ class UniversalSegmentSampler(io.ComfyNode):
                 timeline_end = timeline_start + float(
                     segment_plan.get("generation_seconds") or 0.0
                 )
-                prompt, selected_shots = _crop_prompt_to_timeline_window(
-                    prompt,
-                    timeline_start,
-                    timeline_end,
-                    overlap,
-                    continuation=index > 0,
-                    include_completed_shot_state=bool(continuation_state_summary),
-                )
-                if bool(continuation_state_summary) and index > 0:
+                if continuity_plan is not None:
+                    compiled = _compile_continuity_window_prompt(
+                        prompt,
+                        continuity_plan,
+                        timeline_start,
+                        timeline_end,
+                        overlap,
+                        continuation=index > 0,
+                    )
+                    if compiled is not None:
+                        prompt, selected_shots = compiled
+                        continuity_compiled = True
+                        logging.info(
+                            "【UniversalDirectorConsole】SelfLift 窗口 %d/%d："
+                            "使用连续性事件计划构建窗口提示词，保留 %d 个动作节拍。",
+                            number,
+                            finite["segment_count"],
+                            selected_shots,
+                        )
+                        logging.info(
+                            "【UniversalDirectorConsole】SelfLift 窗口 %d/%d："
+                            "已注入180度轴线、人物左右站位和越轴连续性约束。",
+                            number,
+                            finite["segment_count"],
+                        )
+                if not continuity_compiled:
+                    prompt, selected_shots = _crop_prompt_to_timeline_window(
+                        prompt,
+                        timeline_start,
+                        timeline_end,
+                        overlap,
+                        continuation=index > 0,
+                        include_completed_shot_state=bool(continuation_state_summary),
+                    )
+                if bool(continuation_state_summary) and index > 0 and not continuity_compiled:
                     logging.info(
                         "【UniversalDirectorConsole】SelfLift 窗口 %d/%d："
                         "已注入已完成 Shot 的状态清单（仅用于连续性，不重演）。",
                         number,
                         finite["segment_count"],
                     )
-                if bool(continuation_tail_frame_guide) and index > 0:
+                if continuity_window_continuation:
+                    if previous_images is None:
+                        raise ValueError(
+                            "Continuity-plan continuation requires decoded frames from the previous window"
+                        )
+                    continuation_frame = graph.node(
+                        "UniversalH3ContinuationGuideFrame",
+                        id=f"continuation_frame_{number}",
+                        images=previous_images,
+                        overlap_frames=overlap,
+                    ).out(0)
+                    logging.info(
+                        "【UniversalDirectorConsole】SelfLift 窗口 %d/%d："
+                        "使用前一窗口重叠区对应帧锁定续窗开场（重叠 %d 帧），"
+                        "保留 Qwen 身份参考并停用原始图片 latent 参考。",
+                        number,
+                        finite["segment_count"],
+                        overlap,
+                    )
+                elif bool(continuation_tail_frame_guide) and index > 0:
                     if previous_images is None:
                         raise ValueError(
                             "Continuation tail-frame guide requires decoded frames from the previous window"
                         )
-                    continuation_frame = previous_images
+                    continuation_frame = graph.node(
+                        "UniversalH3ContinuationGuideFrame",
+                        id=f"continuation_frame_{number}",
+                        images=previous_images,
+                        overlap_frames=overlap,
+                    ).out(0)
                     logging.info(
                         "【UniversalDirectorConsole】SelfLift 窗口 %d/%d："
-                        "使用前一窗口尾帧作为 H3 起始状态参考。",
+                        "使用前一窗口重叠区对应帧作为 H3 起始状态参考（重叠 %d 帧）。",
                         number,
                         finite["segment_count"],
+                        overlap,
                     )
                 if low_vram_multi_window and index > 0:
                     prompt = _strip_picture_reference_markup(prompt)
@@ -2153,7 +2678,7 @@ class UniversalSegmentSampler(io.ComfyNode):
                         number,
                         finite["segment_count"],
                     )
-                if selected_shots is not None:
+                if selected_shots is not None and not continuity_compiled:
                     logging.info(
                         "【UniversalDirectorConsole】SelfLift 窗口 %d/%d："
                         "按本窗口时间裁切提示词，保留 %d 个镜头",
@@ -2161,14 +2686,14 @@ class UniversalSegmentSampler(io.ComfyNode):
                         finite["segment_count"],
                         selected_shots,
                     )
-                else:
+                elif not continuity_compiled:
                     logging.warning(
                         "【UniversalDirectorConsole】SelfLift 窗口 %d/%d："
                         "提示词没有可按时间裁切的 [Shot N]，将沿用完整提示词",
                         number,
                         finite["segment_count"],
                     )
-                if index > 0:
+                if index > 0 and not continuity_compiled:
                     prompt, injected = _inject_continuity_instruction(
                         prompt,
                         overlap,
@@ -2193,6 +2718,14 @@ class UniversalSegmentSampler(io.ComfyNode):
                     timeline_end,
                     "承接前一窗，" if index > 0 else "",
                     window_seed,
+                )
+
+            if not continuity_compiled:
+                prompt = _inject_axis_continuity_instruction(prompt)
+                logging.info(
+                    "【UniversalDirectorConsole】H3 段 %d/%d：已注入180度轴线与人物左右位置约束。",
+                    number,
+                    finite["segment_count"],
                 )
             
             # 1. 构建编码器（完全保留参考图，防止 H3 内部序列长度错乱引发巨量广播）

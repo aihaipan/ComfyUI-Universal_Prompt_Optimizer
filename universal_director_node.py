@@ -51,7 +51,8 @@ class UniversalMiniMax_H3Director(io.ComfyNode):
                 audio_mode="参考音色", bridge_overlaps="", save_video=False, 
                 filename_prefix="Universal_MiniMax_H3director/Universal_MiniMax_H3director", refmod_mods=None,
                 tile_overlap_patches=0, low_vram_window_overlap_frames=5,
-                continuation_tail_frame_guide=False, continuation_state_summary=False):
+                continuation_tail_frame_guide=False, continuation_state_summary=False,
+                continuity_plan_json=""):
         
         # 【防御】检查所有必须的模型输入
         if vae is None or clip is None or model is None or audio_vae is None:
@@ -105,6 +106,7 @@ class UniversalMiniMax_H3Director(io.ComfyNode):
             low_vram_window_overlap_frames=low_vram_window_overlap_frames,
             continuation_tail_frame_guide=continuation_tail_frame_guide,
             continuation_state_summary=continuation_state_summary,
+            continuity_plan_json=continuity_plan_json,
             exec_mode=exec_mode,
             bridge_overlaps=bridge_overlaps,
             sampler_name="euler", scheduler="simple", steps=steps, denoise=1.0, seed=seed,

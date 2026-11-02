@@ -394,10 +394,19 @@ class UniversalDirectorUI(io.ComfyNode):
         _low_vram_window_overlap_frames = int(low_vram_window_overlap_frames or 5)
         _continuation_tail_frame_guide = bool(continuation_tail_frame_guide)
         _continuation_state_summary = bool(continuation_state_summary)
+        _continuity_plan_json = ""
         _save_video = False  # 【修复】给个初始值，避免未定义报错
         try:
             if gh_state_json:
                 st = json.loads(gh_state_json)
+                continuity_plan = st.get("continuityPlan")
+                if not isinstance(continuity_plan, dict):
+                    slot = "refmod" if st.get("currentSubView") == "refmod" else "video"
+                    mode_state = st.get("modeState") if isinstance(st.get("modeState"), dict) else {}
+                    cache = mode_state.get(slot, {}).get("cache") if isinstance(mode_state.get(slot), dict) else None
+                    continuity_plan = cache.get("continuityPlan") if isinstance(cache, dict) else None
+                if isinstance(continuity_plan, dict):
+                    _continuity_plan_json = json.dumps(continuity_plan, ensure_ascii=False)
                 if "dirWidth" in st: _w = int(st["dirWidth"])
                 if "dirHeight" in st: _h = int(st["dirHeight"])
                 if "dirRefineWidth" in st: _refine_w = int(st["dirRefineWidth"])
@@ -511,6 +520,7 @@ class UniversalDirectorUI(io.ComfyNode):
             low_vram_window_overlap_frames=_low_vram_window_overlap_frames,
             continuation_tail_frame_guide=_continuation_tail_frame_guide,
             continuation_state_summary=_continuation_state_summary,
+            continuity_plan_json=_continuity_plan_json,
             refmod_mods=refmod_mods  # 【补上】传给中转层
         )
 
